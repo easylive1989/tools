@@ -54,6 +54,15 @@ PP-OCRv5 on RapidOCR/onnxruntime, then rule-based field extraction in `invoice_f
 (pure functions, tested by `invoice_ocr/tests`). Models download once to `~/.cache/invoice_ocr/`
 (sha256-checked); the upstream dict has a stray empty 2nd line that must be dropped.
 
+## discord_voice (語音頻道成員)
+
+`uv run` script (`discord_voice/voice_members.py`) that prints the display names of the people in one
+Discord voice channel, one per line, and copies them to the clipboard (`pbcopy`). Reads
+`DISCORD_BOT_TOKEN`, `DISCORD_VOICE_CHANNEL_ID`, optional `DISCORD_VOICE_IGNORE_NAMES` from
+`discord_voice/.env`. Voice states only come over the Gateway, so it logs in briefly (intents: guilds +
+voice_states, no privileged intents) and fetches member names via REST. `voice_members.sh` is the
+Raycast Script Command wrapper (adds `~/.local/bin` to PATH for `uv`).
+
 ## Read later (not in this repo)
 
 Links shared in the `待讀清單` Discord channel become RSS via the self-hosted RSSHub on oracle-arm
