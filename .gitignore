@@ -49,3 +49,7 @@ publixia/
 
 # Brainstorming visual companion temp files
 .superpowers/
+
+# yt_audio build output
+yt_audio/yt_audio_app
+yt_audio/yt_audio_app.stamp
