@@ -1,7 +1,7 @@
 # yt_audio — YouTube 聲音播放器
 
 在選單列常駐的小播放器：貼上 YouTube 網址，只串流播放聲音，拿來當 podcast 聽。
-不解碼影片、不開瀏覽器；播放中實際記憶體約 30 MB，CPU 接近 0。
+不解碼影片、不開瀏覽器；播放中實際記憶體約 30–70 MB，CPU 接近 0。
 
 ## 需求
 
@@ -31,7 +31,8 @@ bash yt_audio/yt_audio.sh
 
 ## YouTube 改版、播不了的時候
 
-先更新 `yt-dlp`：
+症狀：短片能播、長片「播放失敗」或一直不出聲，或錯誤訊息提到 HTTP 403。
+這幾乎都是 `yt-dlp` 太舊（拿到的網址只能讀開頭約 1 MB），先更新 `yt-dlp`：
 
 ```bash
 pip install -U yt-dlp   # 用 pip 裝的

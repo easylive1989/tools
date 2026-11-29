@@ -145,6 +145,39 @@ local.setRate(1.25)
 check(abs(reported - (start + 15 + 2.6)) < 0.35, "elapsed fresh on state change (expected ~\(start + 17.6), got \(reported))")
 local.pause()
 
+// MARK: - 分段抓取（YouTube 拒絕超過約 10 MB 的 Range 請求）
+
+check(parseContentRangeTotal("bytes 0-1/210987172") == 210987172, "content-range total")
+check(parseContentRangeTotal("bytes 0-1/*") == nil && parseContentRangeTotal(nil) == nil, "content-range unknown total")
+check(chunkRange(offset: 0, end: 10_000_000, chunkSize: 1_048_576) == 0...1_048_575, "first chunk")
+check(chunkRange(offset: 9_500_000, end: 10_000_000, chunkSize: 1_048_576) == 9_500_000...10_000_000, "last chunk clipped to end")
+let hlsJSON = #"{"id":"l","title":"Live","url":"https://manifest.googlevideo.com/x/index.m3u8","protocol":"m3u8_native"}"#
+check((try? parseTrack(Data(hlsJSON.utf8)))?.isHLS == true, "m3u8 protocol is HLS")
+let hlsPathExpire = #"{"id":"h","title":"H","duration":13037,"url":"https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1795959776/ei/abc/file/index.m3u8","protocol":"m3u8_native"}"#
+check((try? parseTrack(Data(hlsPathExpire.utf8)))?.expiresAt == Date(timeIntervalSince1970: 1795959776), "HLS expire read from path")
+check((try? parseTrack(Data(full.utf8)))?.isHLS == false, "https protocol is not HLS")
+
+check(ChunkFetchError(status: 403).errorDescription?.contains("pip install -U yt-dlp") == true, "403 message tells how to update yt-dlp")
+
+// 舊版 yt-dlp 的網址：開頭（取長度）可以讀，後面的資料 403。不能無聲地一直等，要停下並顯示錯誤
+@Sendable func forbiddenAfterStart(_ req: URLRequest) async throws -> (Data, URLResponse) {
+    let url = req.url!
+    if req.value(forHTTPHeaderField: "Range") == "bytes=0-1" {
+        let r = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                                headerFields: ["Content-Range": "bytes 0-1/50000000"])!
+        return (Data([0, 0]), r)
+    }
+    throw ChunkFetchError(status: 403)
+}
+let forbidden = PlayerModel(resolve: { _ in
+    Track(id: "f", title: "Forbidden", duration: 3000, audioURL: URL(string: "https://example.invalid/a.m4a")!,
+          httpHeaders: [:], expiresAt: nil)
+}, transport: forbiddenAfterStart)
+await forbidden.open("https://youtu.be/f")
+try? await Task.sleep(nanoseconds: 3_000_000_000)
+check(!forbidden.isPlaying && forbidden.errorMessage?.contains("yt-dlp") == true,
+      "chunk 403 surfaces error (playing \(forbidden.isPlaying), error \(forbidden.errorMessage ?? "nil"))")
+
 // MARK: - Review 修正
 
 // yt-dlp 卡住：逾時要結束並丟 timedOut
@@ -158,7 +191,7 @@ do {
     check(false, "hung process wrong error \(error)")
 }
 check(Date().timeIntervalSince(started) < 3, "timeout returns promptly")
-check(ytDlpFormat == "bestaudio[ext=m4a]/bestaudio/worst", "format falls back to worst for live HLS")
+check(ytDlpFormat == "234/233/bestaudio[ext=m4a]/bestaudio/worst", "format prefers HLS audio (234/233), falls back to m4a, then worst for live")
 
 // 重新解析途中按暫停：解析完不能自己開始播
 var slowClock = t0
@@ -259,6 +292,19 @@ if ProcessInfo.processInfo.environment["YT_AUDIO_NETWORK_TEST"] == "1" {
     } catch {
         check(false, "network: live stream resolves (\(error))")
     }
+
+    // 超過 10 MB 的音訊（3.6 小時）：要能播、能跳轉
+    let long = PlayerModel()
+    await long.open("https://www.youtube.com/watch?v=B7sncloYevg")
+    try? await Task.sleep(nanoseconds: 5_000_000_000)
+    check(long.isPlaying && long.errorMessage == nil && (long.player.currentItem?.currentTime().seconds ?? 0) >= 1,
+          "network: long video plays (error \(long.errorMessage ?? "nil"))")
+    for _ in 0..<4 { long.skip(by: skipForwardSeconds) }
+    let target = long.elapsed
+    try? await Task.sleep(nanoseconds: 4_000_000_000)
+    let afterSkip = long.player.currentItem?.currentTime().seconds ?? 0
+    check(long.errorMessage == nil && afterSkip >= target, "network: long video seeks (target \(target), now \(afterSkip))")
+    long.pause()
 
     // 真的串流播放：幾秒後 elapsed 要往前走
     let real = PlayerModel()

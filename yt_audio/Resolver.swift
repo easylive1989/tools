@@ -8,6 +8,7 @@ struct Track: Equatable {
     let audioURL: URL
     let httpHeaders: [String: String]
     let expiresAt: Date?           // 來自 audioURL 的 expire= 參數
+    var isHLS = false              // 直播的 m3u8；其他是一般 https 檔案
 }
 
 enum ResolveError: Error, Equatable {
@@ -75,11 +76,18 @@ func parseTrack(_ json: Data) throws -> Track {
 
     let duration = (obj["duration"] as? NSNumber)?.doubleValue
     let headers = obj["http_headers"] as? [String: String] ?? [:]
-    let expire = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-        .queryItems?.first(where: { $0.name == "expire" })?.value
+    // 一般網址在 query（?expire=…），HLS manifest 在路徑（/expire/…/）。
+    let pathParts = url.pathComponents
+    let pathExpire = pathParts.firstIndex(of: "expire").flatMap { i in
+        i + 1 < pathParts.count ? pathParts[i + 1] : nil
+    }
+    let expire = (URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?.first(where: { $0.name == "expire" })?.value ?? pathExpire)
         .flatMap(Double.init)
+    let proto = obj["protocol"] as? String ?? ""
     return Track(id: id, title: title, duration: duration, audioURL: url,
-                 httpHeaders: headers, expiresAt: expire.map { Date(timeIntervalSince1970: $0) })
+                 httpHeaders: headers, expiresAt: expire.map { Date(timeIntervalSince1970: $0) },
+                 isHLS: proto.hasPrefix("m3u8") || url.path.hasSuffix(".m3u8"))
 }
 
 /// stderr 中最後一行 "ERROR:"；沒有的話取最後一行非空內容。
@@ -129,8 +137,10 @@ func resolveTrack(_ input: String) async throws -> Track {
     return try parseTrack(stdout)
 }
 
+/// 優先用純音訊 HLS（234 高音質、233 低音質）：AVPlayer 原生串流，長片也能馬上播、快速跳轉。
+/// 一般 m4a 是分段式 MP4，AVPlayer 要先掃完整個檔案才能播，長片會等很久，只當備案。
 /// 直播只有影音混合的 HLS，沒有純音訊格式，所以最後退回最小的影音格式。
-let ytDlpFormat = "bestaudio[ext=m4a]/bestaudio/worst"
+let ytDlpFormat = "234/233/bestaudio[ext=m4a]/bestaudio/worst"
 let ytDlpTimeout: TimeInterval = 60
 
 /// 執行外部程式並收集 stdout / stderr；超過 timeout 秒就中止並丟 ResolveError.timedOut。

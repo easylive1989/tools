@@ -36,6 +36,7 @@ final class PlayerModel: ObservableObject {
 
     private let resolve: (String) async throws -> Track
     private let now: () -> Date
+    private let transport: ChunkTransport?
     /// 不設 private：測試要看真正的播放速度與位置。外部請只讀不改。
     let player = AVPlayer()
 
@@ -48,13 +49,16 @@ final class PlayerModel: ObservableObject {
     private var retriedAfterFailure = false
     private var wantsPlay = false          // 使用者最後一次是要播還是要停（重新解析回來時看這個）
     private var statusObservation: NSKeyValueObservation?
+    private var loader: ChunkedResourceLoader?   // resourceLoader 的 delegate 是 weak，要自己留著
     private var timeObserver: Any?
     private var notificationTokens: [NSObjectProtocol] = []
 
     init(resolve: @escaping (String) async throws -> Track = resolveTrack,
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = Date.init,
+         transport: ChunkTransport? = nil) {
         self.resolve = resolve
         self.now = now
+        self.transport = transport
 
         // 1 秒更新一次就夠，更密只會多耗 CPU。
         timeObserver = player.addPeriodicTimeObserver(
@@ -175,7 +179,22 @@ final class PlayerModel: ObservableObject {
         pendingSeek = seconds > 0 ? seconds : nil
         elapsed = seconds
 
-        let asset = AVURLAsset(url: t.audioURL, options: ["AVURLAssetHTTPHeaderFieldsKey": t.httpHeaders])
+        let asset: AVURLAsset
+        if needsChunkedLoading(t) {
+            let l = ChunkedResourceLoader(url: t.audioURL, headers: t.httpHeaders, transport: transport)
+            l.onError = { [weak self, weak l] error in
+                Task { @MainActor in
+                    guard let self, let l, l === self.loader else { return }
+                    self.itemDidFail(self.player.currentItem, error: error)
+                }
+            }
+            asset = AVURLAsset(url: l.assetURL)
+            asset.resourceLoader.setDelegate(l, queue: l.queue)
+            loader = l
+        } else {
+            asset = AVURLAsset(url: t.audioURL, options: ["AVURLAssetHTTPHeaderFieldsKey": t.httpHeaders])
+            loader = nil
+        }
         let item = AVPlayerItem(asset: asset)
         statusObservation = item.observe(\.status) { [weak self] item, _ in
             Task { @MainActor in self?.itemStatusChanged(item) }

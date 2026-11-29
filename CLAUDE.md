@@ -67,7 +67,10 @@ Raycast Script Command wrapper (adds `~/.local/bin` to PATH for `uv`).
 
 Menu-bar-only macOS app (`yt_audio/*.swift`, built with `swiftc` by `yt_audio/yt_audio.sh`, a Raycast Script
 Command that rebuilds + codesigns on source change and keeps a single instance). Paste a YouTube URL →
-`yt-dlp -j` resolves an audio-only (m4a) URL + headers → `AVPlayer` streams it. The URL expires (~6h); `PlayerModel`
+`yt-dlp -j` resolves an audio URL + headers → `AVPlayer` streams it. Format order `234/233` (audio-only HLS —
+AVPlayer can't progressively play YouTube's fragmented-MP4 m4a until it has scanned the whole file) → m4a via
+`ChunkedLoader.swift` (1 MB Range requests; open-ended ranges get throttled) → `worst` (live streams).
+An outdated yt-dlp yields URLs that 403 after the first ~1 MB; the fix is updating yt-dlp. The URL expires (~6h); `PlayerModel`
 re-resolves and seeks back when it is stale or fails mid-play. No progress is saved. Tests: `bash yt_audio/run_tests.sh`
 (plain `swiftc` runner in `yt_audio/tests/main.swift`; `YT_AUDIO_NETWORK_TEST=1` hits YouTube).
 
