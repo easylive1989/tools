@@ -15,6 +15,7 @@ enum ResolveError: Error, Equatable {
     case ytDlpNotFound
     case ytDlpFailed(String)       // stderr 裡最後一行 "ERROR:"，沒有就用最後一行非空 stderr
     case badOutput
+    case timedOut                  // yt-dlp 太久沒結束，已被中止
 }
 
 extension ResolveError {
@@ -28,6 +29,8 @@ extension ResolveError {
             return "yt-dlp 失敗：\(line)\n可試試 yt-dlp -U 更新"
         case .badOutput:
             return "yt-dlp 回傳的資料看不懂，可試試 yt-dlp -U 更新"
+        case .timedOut:
+            return "yt-dlp 超過 \(Int(ytDlpTimeout)) 秒沒有回應，請檢查網路後再試"
         }
     }
 }
@@ -111,18 +114,38 @@ func resolveTrack(_ input: String) async throws -> Track {
                                 isExecutable: FileManager.default.isExecutableFile(atPath:))
     else { throw ResolveError.ytDlpNotFound }
 
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: ytDlp)
-    process.arguments = ["--no-playlist", "--no-warnings", "-f", "bestaudio[ext=m4a]/bestaudio", "-j", url]
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
-    process.environment = env
+    let (status, stdout, stderr) = try await runProcess(
+        executable: ytDlp,
+        arguments: ["--no-playlist", "--no-warnings", "-f", ytDlpFormat, "-j", url],
+        environment: env,
+        timeout: ytDlpTimeout
+    )
+
+    guard status == 0 else {
+        throw ResolveError.ytDlpFailed(lastErrorLine(String(decoding: stderr, as: UTF8.self)))
+    }
+    return try parseTrack(stdout)
+}
+
+/// 直播只有影音混合的 HLS，沒有純音訊格式，所以最後退回最小的影音格式。
+let ytDlpFormat = "bestaudio[ext=m4a]/bestaudio/worst"
+let ytDlpTimeout: TimeInterval = 60
+
+/// 執行外部程式並收集 stdout / stderr；超過 timeout 秒就中止並丟 ResolveError.timedOut。
+func runProcess(executable: String, arguments: [String], environment: [String: String]? = nil,
+                timeout: TimeInterval) async throws -> (Int32, Data, Data) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+    if let environment { process.environment = environment }
     let out = Pipe(), err = Pipe()
     process.standardOutput = out
     process.standardError = err
     process.standardInput = FileHandle.nullDevice
 
-    let (status, stdout, stderr): (Int32, Data, Data) = try await withCheckedThrowingContinuation { cont in
+    return try await withCheckedThrowingContinuation { cont in
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try process.run()
@@ -130,24 +153,41 @@ func resolveTrack(_ input: String) async throws -> Track {
                 cont.resume(throwing: ResolveError.ytDlpFailed(error.localizedDescription))
                 return
             }
+            // 逾時就中止；pipe 會因此關閉，下面的讀取也會跟著結束。
+            let timedOut = Flag()
+            let killer = DispatchWorkItem {
+                if process.isRunning {
+                    timedOut.set()
+                    process.terminate()
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+
             // 先把兩個 pipe 讀完再等結束：JSON 有數百 KB，不讀會塞滿 pipe 卡死。
             var errData = Data()
-            let errReader = DispatchQueue.global(qos: .utility)
             let group = DispatchGroup()
             group.enter()
-            errReader.async {
+            DispatchQueue.global(qos: .utility).async {
                 errData = err.fileHandleForReading.readDataToEndOfFile()
                 group.leave()
             }
             let outData = out.fileHandleForReading.readDataToEndOfFile()
             group.wait()
             process.waitUntilExit()
-            cont.resume(returning: (process.terminationStatus, outData, errData))
+            killer.cancel()
+            if timedOut.isSet {
+                cont.resume(throwing: ResolveError.timedOut)
+            } else {
+                cont.resume(returning: (process.terminationStatus, outData, errData))
+            }
         }
     }
+}
 
-    guard status == 0 else {
-        throw ResolveError.ytDlpFailed(lastErrorLine(String(decoding: stderr, as: UTF8.self)))
-    }
-    return try parseTrack(stdout)
+/// 跨 thread 設定一次的旗標。
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }

@@ -36,7 +36,8 @@ final class PlayerModel: ObservableObject {
 
     private let resolve: (String) async throws -> Track
     private let now: () -> Date
-    private let player = AVPlayer()
+    /// 不設 private：測試要看真正的播放速度與位置。外部請只讀不改。
+    let player = AVPlayer()
 
     private var input: String?             // normalize 後的網址，重新解析用
     private var track: Track?
@@ -45,6 +46,7 @@ final class PlayerModel: ObservableObject {
     private var inFlightSeek: Double?      // 已送出但還沒完成的 seek 目標（currentTime 還是舊值）
     private var itemWasReady = false
     private var retriedAfterFailure = false
+    private var wantsPlay = false          // 使用者最後一次是要播還是要停（重新解析回來時看這個）
     private var statusObservation: NSKeyValueObservation?
     private var timeObserver: Any?
     private var notificationTokens: [NSObjectProtocol] = []
@@ -108,16 +110,18 @@ final class PlayerModel: ObservableObject {
 
     func play() async {
         guard track != nil, !isLoading else { return }
+        wantsPlay = true
         let failed = player.currentItem?.status == .failed
         if failed || shouldRefresh(expiresAt: track?.expiresAt, resolvedAt: resolvedAt, now: now()) {
             retriedAfterFailure = false
-            guard await refresh(at: currentPosition()) else { return }
+            guard await refresh(at: resumePosition()), wantsPlay else { return }
         }
         errorMessage = nil
         startPlayback()
     }
 
     func pause() {
+        wantsPlay = false
         player.pause()
         isPlaying = false
         notify()
@@ -148,6 +152,11 @@ final class PlayerModel: ObservableObject {
     private func notify() {
         elapsed = currentPosition()
         onStateChange?()
+    }
+
+    /// 重新解析後要回到的位置；直播沒有固定秒數，直接回到最新進度。
+    private func resumePosition() -> Double {
+        duration == nil ? 0 : currentPosition()
     }
 
     private func currentPosition() -> Double {
@@ -181,6 +190,7 @@ final class PlayerModel: ObservableObject {
         defer { isLoading = false }
         do {
             load(try await resolve(input), at: seconds)
+            errorMessage = nil
             return true
         } catch {
             stop(with: describe(error))
@@ -189,13 +199,15 @@ final class PlayerModel: ObservableObject {
     }
 
     private func startPlayback() {
+        wantsPlay = true
         player.defaultRate = rate
-        player.play()
+        // 還有待跳的秒數時先不播，等 readyToPlay 跳完再播，免得先冒出一小段 0:00。
+        if pendingSeek == nil { player.play() }
         isPlaying = true
         notify()
     }
 
-    private func seek(to seconds: Double) {
+    private func seek(to seconds: Double, then completion: (() -> Void)? = nil) {
         elapsed = seconds
         if itemWasReady {
             inFlightSeek = seconds
@@ -203,6 +215,7 @@ final class PlayerModel: ObservableObject {
                 Task { @MainActor in
                     // 被後來的 seek 取代時，目標已經換掉，不要清掉別人的
                     if self?.inFlightSeek == seconds { self?.inFlightSeek = nil }
+                    completion?()
                 }
             }
         } else {
@@ -211,6 +224,7 @@ final class PlayerModel: ObservableObject {
     }
 
     private func stop(with message: String) {
+        wantsPlay = false
         player.pause()
         isPlaying = false
         errorMessage = message
@@ -224,7 +238,10 @@ final class PlayerModel: ObservableObject {
             itemWasReady = true
             if let target = pendingSeek {
                 pendingSeek = nil
-                player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+                seek(to: target) { [weak self] in
+                    guard let self, self.wantsPlay, item === self.player.currentItem else { return }
+                    self.player.play()
+                }
             }
         case .failed:
             itemDidFail(item, error: item.error)
@@ -243,16 +260,18 @@ final class PlayerModel: ObservableObject {
 
     /// 曾經能播（網址中途過期或斷線）才自動重新解析一次；否則停下並顯示錯誤。
     private func itemDidFail(_ item: AnyObject?, error: Error?) {
-        guard item === player.currentItem else { return }
+        // 同一次失敗常會同時收到 status=.failed 和 FailedToPlayToEndTime；重新解析中就忽略後到的。
+        guard item === player.currentItem, !isLoading else { return }
         let message = "播放失敗：\(error?.localizedDescription ?? "未知錯誤")"
         guard itemWasReady, !retriedAfterFailure, isPlaying else {
             stop(with: message)
             return
         }
         retriedAfterFailure = true
-        let position = currentPosition()
+        let position = resumePosition()
+        isLoading = true                   // 同步設好，Task 開始前到的第二個失敗訊號才會被擋掉
         Task {
-            if await refresh(at: position) { startPlayback() }
+            if await refresh(at: position), wantsPlay { startPlayback() }
         }
     }
 }

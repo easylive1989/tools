@@ -145,6 +145,95 @@ local.setRate(1.25)
 check(abs(reported - (start + 15 + 2.6)) < 0.35, "elapsed fresh on state change (expected ~\(start + 17.6), got \(reported))")
 local.pause()
 
+// MARK: - Review 修正
+
+// yt-dlp 卡住：逾時要結束並丟 timedOut
+let started = Date()
+do {
+    _ = try await runProcess(executable: "/bin/sleep", arguments: ["5"], timeout: 0.5)
+    check(false, "hung process should time out")
+} catch let e as ResolveError {
+    check(e == .timedOut, "hung process throws timedOut (got \(e))")
+} catch {
+    check(false, "hung process wrong error \(error)")
+}
+check(Date().timeIntervalSince(started) < 3, "timeout returns promptly")
+check(ytDlpFormat == "bestaudio[ext=m4a]/bestaudio/worst", "format falls back to worst for live HLS")
+
+// 重新解析途中按暫停：解析完不能自己開始播
+var slowClock = t0
+let slow = PlayerModel(resolve: { _ in
+    try? await Task.sleep(nanoseconds: 300_000_000)
+    return fakeTrack(slowClock.addingTimeInterval(3600))
+}, now: { slowClock })
+await slow.open("https://youtu.be/abc")
+slow.pause()
+slowClock = t0.addingTimeInterval(7200)
+let resuming = Task { await slow.play() }
+try? await Task.sleep(nanoseconds: 100_000_000)
+slow.pause()
+await resuming.value
+check(!slow.isPlaying, "pause during re-resolve wins")
+
+// 暫停過期後再播：要回到暫停的位置，而且不能先從 0:00 冒出聲音
+var wavClock = t0
+var wavCalls = 0
+let resume = PlayerModel(resolve: { _ in
+    wavCalls += 1
+    return Track(id: "w", title: "Silence", duration: 120, audioURL: wav, httpHeaders: [:], expiresAt: wavClock.addingTimeInterval(3600))
+}, now: { wavClock })
+await resume.open("https://youtu.be/w")
+try? await Task.sleep(nanoseconds: 2_000_000_000)
+resume.pause()
+let pausedAt = resume.elapsed
+wavClock = t0.addingTimeInterval(7200)
+await resume.play()
+var minPlayerTime = Double.infinity
+for _ in 0..<50 {
+    // 還沒跳轉前 currentTime 是 0 但沒在播；只看真的往前走的時間
+    if let t = resume.player.currentItem?.currentTime().seconds, t.isFinite, t > 0.001 { minPlayerTime = min(minPlayerTime, t) }
+    try? await Task.sleep(nanoseconds: 20_000_000)
+}
+check(wavCalls == 2, "expired resume re-resolves")
+check(minPlayerTime >= pausedAt - 0.5, "no blip from 0:00 on resume (paused \(pausedAt), min \(minPlayerTime))")
+let resumedTime = resume.player.currentItem?.currentTime().seconds ?? 0
+check(resume.isPlaying && resumedTime > pausedAt + 0.3, "resumes from paused position (paused \(pausedAt), now \(resumedTime))")
+
+// 還有待跳的秒數（item 還沒 ready）時先不播，免得先從 0:00 冒出聲音
+let pendingModel = PlayerModel(resolve: { _ in
+    Track(id: "p", title: "Pending", duration: 100, audioURL: URL(fileURLWithPath: "/nonexistent/yt_audio_test.m4a"),
+          httpHeaders: [:], expiresAt: nil)
+})
+await pendingModel.open("https://youtu.be/p")
+pendingModel.pause()
+pendingModel.skip(by: skipForwardSeconds)
+await pendingModel.play()
+check(pendingModel.isPlaying && pendingModel.player.rate == 0, "with pending seek, player waits (rate \(pendingModel.player.rate))")
+
+// 中途播放失敗時兩個訊號都來：只重試一次，恢復後不留紅字
+let callsBeforeFail = wavCalls
+if let item = resume.player.currentItem {
+    NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item)
+    NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item)
+}
+try? await Task.sleep(nanoseconds: 1_500_000_000)
+check(wavCalls == callsBeforeFail + 1, "double failure signal retries once (calls \(wavCalls - callsBeforeFail))")
+check(resume.isPlaying && resume.errorMessage == nil, "recovered playback shows no error (\(resume.errorMessage ?? "nil"))")
+resume.pause()
+
+// 直播（沒有 duration）重新解析時回到最新進度，不跳回舊秒數
+var liveClock = t0
+let liveModel = PlayerModel(resolve: { _ in
+    Track(id: "l", title: "Live", duration: nil, audioURL: wav, httpHeaders: [:], expiresAt: liveClock.addingTimeInterval(3600))
+}, now: { liveClock })
+await liveModel.open("https://youtu.be/l")
+try? await Task.sleep(nanoseconds: 1_500_000_000)
+liveModel.pause()
+liveClock = t0.addingTimeInterval(7200)
+await liveModel.play()
+check(liveModel.elapsed < 0.5, "live re-resolve does not seek back (got \(liveModel.elapsed))")
+liveModel.pause()
+
 // MARK: - 需要網路（預設不跑）
 
 if ProcessInfo.processInfo.environment["YT_AUDIO_NETWORK_TEST"] == "1" {
@@ -161,6 +250,14 @@ if ProcessInfo.processInfo.environment["YT_AUDIO_NETWORK_TEST"] == "1" {
         check(line.contains("ERROR:"), "network: bad video error has ERROR: line (got \(line))")
     } catch {
         check(false, "network: bad video wrong error \(error)")
+    }
+
+    // 直播只有影音混合的 HLS，要能解析
+    do {
+        let lv = try await resolveTrack("https://www.youtube.com/live/4t4AQ15yj1M")
+        check(lv.duration == nil, "network: live has no duration")
+    } catch {
+        check(false, "network: live stream resolves (\(error))")
     }
 
     // 真的串流播放：幾秒後 elapsed 要往前走
