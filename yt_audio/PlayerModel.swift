@@ -133,7 +133,13 @@ final class PlayerModel: ObservableObject {
 
     func skip(by seconds: Double) {
         guard track != nil else { return }
-        var target = max(0, currentPosition() + seconds)
+        jump(to: currentPosition() + seconds)
+    }
+
+    /// 跳到指定秒數（進度條拖動用），夾在 0...duration 之間。
+    func jump(to seconds: Double) {
+        guard track != nil else { return }
+        var target = max(0, seconds)
         if let duration { target = min(target, duration) }
         seek(to: target)
         notify()

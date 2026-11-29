@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct PanelView: View {
     @ObservedObject var model: PlayerModel
     @ObservedObject var state: PanelState
+    @State private var dragPosition: Double?   // 拖動中的秒數；放開才真的跳轉
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -92,9 +93,33 @@ struct PanelView: View {
             Text(model.title ?? "尚未播放")
                 .font(.headline)
                 .lineLimit(2)
-            Text(timeText)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
+            if let duration = model.duration, duration > 0 {
+                VStack(spacing: 2) {
+                    Slider(
+                        value: Binding(get: { dragPosition ?? model.elapsed },
+                                       set: { dragPosition = $0 }),
+                        in: 0...duration,
+                        onEditingChanged: { editing in
+                            guard !editing, let target = dragPosition else { return }
+                            model.jump(to: target)
+                            dragPosition = nil
+                        }
+                    )
+                    .controlSize(.small)
+                    HStack {
+                        Text(formatTime(dragPosition ?? model.elapsed))
+                        Spacer()
+                        Text(formatTime(duration))
+                    }
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                }
+            } else {
+                // 直播或尚未播放：沒有總長度，只顯示已播時間
+                Text(formatTime(model.elapsed))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
 
             HStack(spacing: 12) {
                 Button { model.skip(by: -skipBackSeconds) } label: { Image(systemName: "gobackward.15") }
@@ -130,12 +155,6 @@ struct PanelView: View {
         }
         .padding(14)
         .frame(width: 360)
-    }
-
-    private var timeText: String {
-        let now = formatTime(model.elapsed)
-        guard let d = model.duration else { return now }
-        return "\(now) / \(formatTime(d))"
     }
 
     private func submit() {

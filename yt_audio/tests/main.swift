@@ -136,6 +136,18 @@ try? await Task.sleep(nanoseconds: 1_000_000_000)
 let playerTime = local.elapsed
 check(abs(playerTime - (start + 15)) < 0.5, "player ends at accumulated position (got \(playerTime))")
 
+// 進度條拖到指定秒數：夾在 0...duration 之間
+local.jump(to: 50)
+check(abs(local.elapsed - 50) < 0.01, "jump to 50 (got \(local.elapsed))")
+try? await Task.sleep(nanoseconds: 500_000_000)
+check(abs((local.player.currentItem?.currentTime().seconds ?? 0) - 50) < 0.5, "player lands at 50")
+local.jump(to: 500)
+check(local.elapsed == 120, "jump past end clamps to duration (got \(local.elapsed))")
+local.jump(to: -5)
+check(local.elapsed == 0, "jump before start clamps to 0 (got \(local.elapsed))")
+local.jump(to: start + 15)
+try? await Task.sleep(nanoseconds: 500_000_000)
+
 // 狀態改變時交給 NowPlaying 的 elapsed 要是當下位置，不是最多慢 1 秒的舊值
 var reported: Double = -1
 local.onStateChange = { reported = local.elapsed }
