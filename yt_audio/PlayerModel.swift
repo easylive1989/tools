@@ -1,0 +1,246 @@
+// AVPlayer 包裝：播放狀態，以及「網址過期就重新解析、跳回原本秒數」。
+import AVFoundation
+import Combine
+import Foundation
+
+let playbackRates: [Float] = [1.0, 1.25, 1.5, 2.0]
+let skipBackSeconds: Double = 15
+let skipForwardSeconds: Double = 30
+
+/// 59 → "0:59"、3723 → "1:02:03"；NaN 或負數 → "0:00"。
+func formatTime(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds > 0 else { return "0:00" }
+    let s = Int(seconds)
+    let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+    return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
+}
+
+/// 網址到期前 5 分鐘就算過期；沒有到期時間就以解析後 3 小時為限。
+func shouldRefresh(expiresAt: Date?, resolvedAt: Date, now: Date) -> Bool {
+    if let expiresAt { return now >= expiresAt.addingTimeInterval(-300) }
+    return now >= resolvedAt.addingTimeInterval(3 * 3600)
+}
+
+@MainActor
+final class PlayerModel: ObservableObject {
+    @Published private(set) var title: String?
+    @Published private(set) var elapsed: Double = 0
+    @Published private(set) var duration: Double?
+    @Published private(set) var isPlaying = false
+    @Published private(set) var isLoading = false
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var rate: Float = 1.0
+
+    /// 標題、播放／暫停、速度、跳轉時呼叫（給 NowPlaying）。
+    var onStateChange: (() -> Void)?
+
+    private let resolve: (String) async throws -> Track
+    private let now: () -> Date
+    private let player = AVPlayer()
+
+    private var input: String?             // normalize 後的網址，重新解析用
+    private var track: Track?
+    private var resolvedAt = Date.distantPast
+    private var pendingSeek: Double?       // item 還沒 ready 時要跳到的秒數
+    private var itemWasReady = false
+    private var retriedAfterFailure = false
+    private var statusObservation: NSKeyValueObservation?
+    private var timeObserver: Any?
+    private var notificationTokens: [NSObjectProtocol] = []
+
+    init(resolve: @escaping (String) async throws -> Track = resolveTrack,
+         now: @escaping () -> Date = Date.init) {
+        self.resolve = resolve
+        self.now = now
+
+        // 1 秒更新一次就夠，更密只會多耗 CPU。
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 1, preferredTimescale: 1), queue: .main
+        ) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, self.pendingSeek == nil, time.seconds.isFinite else { return }
+                self.elapsed = time.seconds
+            }
+        }
+        let center = NotificationCenter.default
+        notificationTokens.append(center.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
+        ) { [weak self] note in
+            let item = note.object as AnyObject?
+            MainActor.assumeIsolated { self?.itemDidFinish(item) }
+        })
+        notificationTokens.append(center.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main
+        ) { [weak self] note in
+            let item = note.object as AnyObject?
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            MainActor.assumeIsolated { self?.itemDidFail(item, error: error) }
+        })
+    }
+
+    // MARK: - 公開操作
+
+    /// 解析網址並從頭開始播。輸入不是 YouTube 網址時不動目前的播放。
+    func open(_ raw: String) async {
+        guard !isLoading else { return }
+        guard let url = normalizeYouTubeURL(raw) else {
+            errorMessage = ResolveError.notYouTube.message
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let t = try await resolve(url)
+            input = url
+            retriedAfterFailure = false
+            load(t, at: 0)
+            startPlayback()
+        } catch {
+            errorMessage = describe(error)
+        }
+    }
+
+    func togglePlayPause() async {
+        if isPlaying { pause() } else { await play() }
+    }
+
+    func play() async {
+        guard track != nil, !isLoading else { return }
+        let failed = player.currentItem?.status == .failed
+        if failed || shouldRefresh(expiresAt: track?.expiresAt, resolvedAt: resolvedAt, now: now()) {
+            retriedAfterFailure = false
+            guard await refresh(at: currentPosition()) else { return }
+        }
+        errorMessage = nil
+        startPlayback()
+    }
+
+    func pause() {
+        player.pause()
+        elapsed = currentPosition()
+        isPlaying = false
+        onStateChange?()
+    }
+
+    func skip(by seconds: Double) {
+        guard track != nil else { return }
+        var target = max(0, currentPosition() + seconds)
+        if let duration { target = min(target, duration) }
+        seek(to: target)
+        onStateChange?()
+    }
+
+    func setRate(_ newRate: Float) {
+        rate = newRate
+        player.defaultRate = newRate
+        if isPlaying { player.rate = newRate }
+        onStateChange?()
+    }
+
+    // MARK: - 內部
+
+    private func describe(_ error: Error) -> String {
+        (error as? ResolveError)?.message ?? error.localizedDescription
+    }
+
+    private func currentPosition() -> Double {
+        if let pendingSeek { return pendingSeek }
+        let s = player.currentTime().seconds
+        return s.isFinite ? s : elapsed
+    }
+
+    private func load(_ t: Track, at seconds: Double) {
+        track = t
+        resolvedAt = now()
+        title = t.title
+        duration = t.duration
+        itemWasReady = false
+        pendingSeek = seconds > 0 ? seconds : nil
+        elapsed = seconds
+
+        let asset = AVURLAsset(url: t.audioURL, options: ["AVURLAssetHTTPHeaderFieldsKey": t.httpHeaders])
+        let item = AVPlayerItem(asset: asset)
+        statusObservation = item.observe(\.status) { [weak self] item, _ in
+            Task { @MainActor in self?.itemStatusChanged(item) }
+        }
+        player.replaceCurrentItem(with: item)
+    }
+
+    /// 重新解析目前的網址，跳回 seconds。成功回傳 true。
+    private func refresh(at seconds: Double) async -> Bool {
+        guard let input else { return false }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            load(try await resolve(input), at: seconds)
+            return true
+        } catch {
+            stop(with: describe(error))
+            return false
+        }
+    }
+
+    private func startPlayback() {
+        player.defaultRate = rate
+        player.play()
+        isPlaying = true
+        onStateChange?()
+    }
+
+    private func seek(to seconds: Double) {
+        elapsed = seconds
+        if itemWasReady {
+            player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        } else {
+            pendingSeek = seconds
+        }
+    }
+
+    private func stop(with message: String) {
+        player.pause()
+        elapsed = currentPosition()
+        isPlaying = false
+        errorMessage = message
+        onStateChange?()
+    }
+
+    private func itemStatusChanged(_ item: AVPlayerItem) {
+        guard item === player.currentItem else { return }
+        switch item.status {
+        case .readyToPlay:
+            itemWasReady = true
+            if let target = pendingSeek {
+                pendingSeek = nil
+                player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+            }
+        case .failed:
+            itemDidFail(item, error: item.error)
+        default:
+            break
+        }
+    }
+
+    private func itemDidFinish(_ item: AnyObject?) {
+        guard item === player.currentItem else { return }
+        isPlaying = false
+        seek(to: 0)
+        player.pause()
+        onStateChange?()
+    }
+
+    /// 曾經能播（網址中途過期或斷線）才自動重新解析一次；否則停下並顯示錯誤。
+    private func itemDidFail(_ item: AnyObject?, error: Error?) {
+        guard item === player.currentItem else { return }
+        let message = "播放失敗：\(error?.localizedDescription ?? "未知錯誤")"
+        guard itemWasReady, !retriedAfterFailure, isPlaying else {
+            stop(with: message)
+            return
+        }
+        retriedAfterFailure = true
+        let position = currentPosition()
+        Task {
+            if await refresh(at: position) { startPlayback() }
+        }
+    }
+}

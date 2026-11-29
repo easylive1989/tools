@@ -55,6 +55,57 @@ check(findYtDlp(searchDirs: ["/a", "/b"], isExecutable: { $0 == "/b/yt-dlp" }) =
 check(findYtDlp(searchDirs: ["/a"], isExecutable: { _ in false }) == nil, "not found")
 check(defaultYtDlpSearchDirs().contains("/opt/homebrew/bin"), "default dirs include homebrew")
 
+// MARK: - formatTime / shouldRefresh
+
+check(formatTime(59) == "0:59" && formatTime(605) == "10:05" && formatTime(3723) == "1:02:03", "formatTime")
+check(formatTime(.nan) == "0:00" && formatTime(-3) == "0:00", "formatTime bad input")
+
+let t0 = Date(timeIntervalSince1970: 1_000_000)
+check(!shouldRefresh(expiresAt: t0.addingTimeInterval(3600), resolvedAt: t0, now: t0), "fresh url")
+check(shouldRefresh(expiresAt: t0.addingTimeInterval(3600), resolvedAt: t0, now: t0.addingTimeInterval(3600 - 299)), "within 5 min of expire")
+check(!shouldRefresh(expiresAt: nil, resolvedAt: t0, now: t0.addingTimeInterval(3 * 3600 - 1)), "no expire, < 3h")
+check(shouldRefresh(expiresAt: nil, resolvedAt: t0, now: t0.addingTimeInterval(3 * 3600)), "no expire, >= 3h")
+
+// MARK: - PlayerModel（假的 resolver，不碰網路）
+
+// 指向不存在的本機檔：AVPlayer 會很快失敗，且從沒 readyToPlay 過。
+func fakeTrack(_ expire: Date?) -> Track {
+    Track(id: "abc", title: "Episode", duration: nil, audioURL: URL(fileURLWithPath: "/nonexistent/yt_audio_test.m4a"),
+          httpHeaders: [:], expiresAt: expire)
+}
+var calls = 0
+var clock = t0
+let m = PlayerModel(resolve: { _ in calls += 1; return fakeTrack(clock.addingTimeInterval(3600)) }, now: { clock })
+
+await m.open("hello")
+check(calls == 0 && m.errorMessage == ResolveError.notYouTube.message, "non-youtube input: no resolve, shows error")
+
+await m.open("https://youtu.be/abc")
+check(calls == 1 && m.title == "Episode" && m.duration == nil && m.errorMessage == nil, "open sets title, live has no duration")
+check(m.isPlaying && !m.isLoading, "open starts playing")
+
+m.setRate(1.5)
+check(m.rate == 1.5, "set rate")
+m.pause()
+check(!m.isPlaying, "pause")
+
+clock = t0.addingTimeInterval(7200)          // 過期了
+await m.togglePlayPause()
+check(calls == 2 && m.isPlaying && m.rate == 1.5, "resume after expiry re-resolves, keeps rate")
+
+await m.open("hello")
+check(m.title == "Episode" && m.errorMessage != nil, "bad input keeps current track")
+
+// 從沒 ready 過的 item 失敗：不自動重新解析，停下並顯示錯誤
+let callsBefore = calls
+try? await Task.sleep(nanoseconds: 2_000_000_000)
+check(calls == callsBefore, "never-ready failure does not auto re-resolve")
+check(!m.isPlaying && m.errorMessage != nil, "never-ready failure stops and shows error")
+
+let failing = PlayerModel(resolve: { _ in throw ResolveError.ytDlpFailed("ERROR: Private video") })
+await failing.open("https://youtu.be/abc")
+check(failing.errorMessage?.contains("Private video") == true && failing.title == nil && !failing.isLoading, "resolver error shown")
+
 // MARK: - 需要網路（預設不跑）
 
 if ProcessInfo.processInfo.environment["YT_AUDIO_NETWORK_TEST"] == "1" {
@@ -72,6 +123,14 @@ if ProcessInfo.processInfo.environment["YT_AUDIO_NETWORK_TEST"] == "1" {
     } catch {
         check(false, "network: bad video wrong error \(error)")
     }
+
+    // 真的串流播放：幾秒後 elapsed 要往前走
+    let real = PlayerModel()
+    await real.open("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+    try? await Task.sleep(nanoseconds: 4_000_000_000)
+    check(real.isPlaying && real.elapsed >= 1 && real.errorMessage == nil,
+          "network: streams audio (elapsed \(real.elapsed), error \(real.errorMessage ?? "nil"))")
+    real.pause()
 }
 
 print("\(failures) failures")
