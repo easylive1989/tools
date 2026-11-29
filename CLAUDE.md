@@ -63,6 +63,14 @@ Discord voice channel, one per line, and copies them to the clipboard (`pbcopy`)
 voice_states, no privileged intents) and fetches member names via REST. `voice_members.sh` is the
 Raycast Script Command wrapper (adds `~/.local/bin` to PATH for `uv`).
 
+## yt_audio (YouTube 聲音播放器)
+
+Menu-bar-only macOS app (`yt_audio/*.swift`, built with `swiftc` by `yt_audio/yt_audio.sh`, a Raycast Script
+Command that rebuilds + codesigns on source change and keeps a single instance). Paste a YouTube URL →
+`yt-dlp -j` resolves an audio-only (m4a) URL + headers → `AVPlayer` streams it. The URL expires (~6h); `PlayerModel`
+re-resolves and seeks back when it is stale or fails mid-play. No progress is saved. Tests: `bash yt_audio/run_tests.sh`
+(plain `swiftc` runner in `yt_audio/tests/main.swift`; `YT_AUDIO_NETWORK_TEST=1` hits YouTube).
+
 ## Read later (not in this repo)
 
 Links shared in the `待讀清單` Discord channel become RSS via the self-hosted RSSHub on oracle-arm
