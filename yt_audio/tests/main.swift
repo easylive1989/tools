@@ -157,6 +157,23 @@ local.setRate(1.25)
 check(abs(reported - (start + 15 + 2.6)) < 0.35, "elapsed fresh on state change (expected ~\(start + 17.6), got \(reported))")
 local.pause()
 
+// MARK: - 音量（記在 UserDefaults，下次開啟沿用）
+
+let volumeDefaults = UserDefaults(suiteName: "yt_audio_tests")!
+volumeDefaults.removePersistentDomain(forName: "yt_audio_tests")
+let v1 = PlayerModel(resolve: { _ in fakeTrack(nil) }, defaults: volumeDefaults)
+check(v1.volume == 1.0 && v1.player.volume == 1.0, "volume defaults to 100%")
+v1.setVolume(0.3)
+check(v1.volume == 0.3 && v1.player.volume == 0.3, "set volume")
+v1.setVolume(1.5)
+check(v1.volume == 1.0, "volume clamps to 1")
+v1.setVolume(-1)
+check(v1.volume == 0, "volume clamps to 0")
+v1.setVolume(0.45)
+let v2 = PlayerModel(resolve: { _ in fakeTrack(nil) }, defaults: volumeDefaults)
+check(v2.volume == 0.45 && v2.player.volume == 0.45, "volume remembered across launches (got \(v2.volume))")
+volumeDefaults.removePersistentDomain(forName: "yt_audio_tests")
+
 // MARK: - 分段抓取（YouTube 拒絕超過約 10 MB 的 Range 請求）
 
 check(parseContentRangeTotal("bytes 0-1/210987172") == 210987172, "content-range total")

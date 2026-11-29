@@ -30,6 +30,7 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var rate: Float = 1.0
+    @Published private(set) var volume: Float = 1.0
 
     /// 標題、播放／暫停、速度、跳轉時呼叫（給 NowPlaying）。
     var onStateChange: (() -> Void)?
@@ -37,6 +38,8 @@ final class PlayerModel: ObservableObject {
     private let resolve: (String) async throws -> Track
     private let now: () -> Date
     private let transport: ChunkTransport?
+    private let defaults: UserDefaults
+    private static let volumeKey = "volume"
     /// 不設 private：測試要看真正的播放速度與位置。外部請只讀不改。
     let player = AVPlayer()
 
@@ -55,10 +58,17 @@ final class PlayerModel: ObservableObject {
 
     init(resolve: @escaping (String) async throws -> Track = resolveTrack,
          now: @escaping () -> Date = Date.init,
-         transport: ChunkTransport? = nil) {
+         transport: ChunkTransport? = nil,
+         defaults: UserDefaults = .standard) {
         self.resolve = resolve
         self.now = now
         self.transport = transport
+        self.defaults = defaults
+        // 音量記在 UserDefaults，下次開啟沿用（沒存過就是 100%）。
+        if defaults.object(forKey: Self.volumeKey) != nil {
+            volume = min(1, max(0, defaults.float(forKey: Self.volumeKey)))
+        }
+        player.volume = volume
 
         // 1 秒更新一次就夠，更密只會多耗 CPU。
         timeObserver = player.addPeriodicTimeObserver(
@@ -134,6 +144,12 @@ final class PlayerModel: ObservableObject {
     func skip(by seconds: Double) {
         guard track != nil else { return }
         jump(to: currentPosition() + seconds)
+    }
+
+    func setVolume(_ newVolume: Float) {
+        volume = min(1, max(0, newVolume))
+        player.volume = volume
+        defaults.set(volume, forKey: Self.volumeKey)
     }
 
     /// 跳到指定秒數（進度條拖動用），夾在 0...duration 之間。

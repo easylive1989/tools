@@ -140,6 +140,15 @@ struct PanelView: View {
             }
             .disabled(model.title == nil)
 
+            HStack(spacing: 6) {
+                Image(systemName: "speaker.fill")
+                Slider(value: Binding(get: { Double(model.volume) }, set: { model.setVolume(Float($0)) }), in: 0...1)
+                    .controlSize(.small)
+                Image(systemName: "speaker.wave.3.fill")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
             if let message = model.errorMessage {
                 Text(message)
                     .font(.caption)
