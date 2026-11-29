@@ -79,14 +79,16 @@ Scheduled:
 - `update-eat-later.yml` — polls the eat_later Discord channel, extracts restaurant info via Gemini, writes to Notion (cron: every 2h); commits `eat_later/state.json` back
 - `sync-notion-portfolio.yml` — recomputes FIFO cost from the Notion trades table and updates the 收益 / 持股 tables (cron: 08:15 and 20:15 Asia/Taipei)
 
+Tests only (push to `master` / pull request, path-filtered):
+- `test-eat-later.yml` — runs `eat_later/tests` when `eat_later/**` or `common/notion.py` changes
+
 Deployed on push to `master` (path-filtered):
-- `deploy-calorie-log.yml` — tests and deploys `calorie_log` to the oracle-arm VPS (`/opt/calorie-log`, systemd timer)
 - `deploy-urgent-bell.yml` — tests and deploys `urgent_bell` as a Cloudflare Worker (`urgent-bell.paul-learning.dev`)
 
 The stock dashboard moved to a separate repo: <https://github.com/easylive1989/publixia> (`stock.paul-learning.dev`).
 
 Required secrets: `NOTION_SECRET`, `DISCORD_BOT_TOKEN`, `GOOGLE_API_KEY`,
-`VPS_HOST`, `VPS_SSH_KEY`, `NOTION_HOLDINGS_DATA_SOURCE_ID`, `NOTION_PROFIT_DATA_SOURCE_ID`,
+`NOTION_HOLDINGS_DATA_SOURCE_ID`, `NOTION_PROFIT_DATA_SOURCE_ID`,
 `NOTION_TRADES_DATA_SOURCE_ID`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `URGENT_BELL_BARK_KEY`,
 `URGENT_BELL_CALLBACK_SECRET`, `URGENT_BELL_DISCORD_WEBHOOK_URL`, `URGENT_BELL_LINE_CHANNEL_ACCESS_TOKEN`,
 `URGENT_BELL_LINE_CHANNEL_SECRET`.
