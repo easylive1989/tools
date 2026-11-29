@@ -26,10 +26,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = PlayerModel()
     private let panelState = PanelState()
     private var statusItem: NSStatusItem?
+    private var nowPlaying: NowPlaying?
     private let popover = NSPopover()
     private var cancellables: Set<AnyCancellable> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        nowPlaying = NowPlaying(model: model)
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(togglePopover)
