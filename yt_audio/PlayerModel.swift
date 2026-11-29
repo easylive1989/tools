@@ -42,6 +42,7 @@ final class PlayerModel: ObservableObject {
     private var track: Track?
     private var resolvedAt = Date.distantPast
     private var pendingSeek: Double?       // item 還沒 ready 時要跳到的秒數
+    private var inFlightSeek: Double?      // 已送出但還沒完成的 seek 目標（currentTime 還是舊值）
     private var itemWasReady = false
     private var retriedAfterFailure = false
     private var statusObservation: NSKeyValueObservation?
@@ -58,7 +59,7 @@ final class PlayerModel: ObservableObject {
             forInterval: CMTime(seconds: 1, preferredTimescale: 1), queue: .main
         ) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self, self.pendingSeek == nil, time.seconds.isFinite else { return }
+                guard let self, self.pendingSeek == nil, self.inFlightSeek == nil, time.seconds.isFinite else { return }
                 self.elapsed = time.seconds
             }
         }
@@ -118,9 +119,8 @@ final class PlayerModel: ObservableObject {
 
     func pause() {
         player.pause()
-        elapsed = currentPosition()
         isPlaying = false
-        onStateChange?()
+        notify()
     }
 
     func skip(by seconds: Double) {
@@ -128,14 +128,14 @@ final class PlayerModel: ObservableObject {
         var target = max(0, currentPosition() + seconds)
         if let duration { target = min(target, duration) }
         seek(to: target)
-        onStateChange?()
+        notify()
     }
 
     func setRate(_ newRate: Float) {
         rate = newRate
         player.defaultRate = newRate
         if isPlaying { player.rate = newRate }
-        onStateChange?()
+        notify()
     }
 
     // MARK: - 內部
@@ -144,8 +144,14 @@ final class PlayerModel: ObservableObject {
         (error as? ResolveError)?.message ?? error.localizedDescription
     }
 
+    /// 先把 elapsed 對齊當下位置（週期更新最多慢 1 秒），再通知 NowPlaying。
+    private func notify() {
+        elapsed = currentPosition()
+        onStateChange?()
+    }
+
     private func currentPosition() -> Double {
-        if let pendingSeek { return pendingSeek }
+        if let target = pendingSeek ?? inFlightSeek { return target }
         let s = player.currentTime().seconds
         return s.isFinite ? s : elapsed
     }
@@ -156,6 +162,7 @@ final class PlayerModel: ObservableObject {
         title = t.title
         duration = t.duration
         itemWasReady = false
+        inFlightSeek = nil
         pendingSeek = seconds > 0 ? seconds : nil
         elapsed = seconds
 
@@ -185,13 +192,19 @@ final class PlayerModel: ObservableObject {
         player.defaultRate = rate
         player.play()
         isPlaying = true
-        onStateChange?()
+        notify()
     }
 
     private func seek(to seconds: Double) {
         elapsed = seconds
         if itemWasReady {
-            player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+            inFlightSeek = seconds
+            player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600)) { [weak self] _ in
+                Task { @MainActor in
+                    // 被後來的 seek 取代時，目標已經換掉，不要清掉別人的
+                    if self?.inFlightSeek == seconds { self?.inFlightSeek = nil }
+                }
+            }
         } else {
             pendingSeek = seconds
         }
@@ -199,10 +212,9 @@ final class PlayerModel: ObservableObject {
 
     private func stop(with message: String) {
         player.pause()
-        elapsed = currentPosition()
         isPlaying = false
         errorMessage = message
-        onStateChange?()
+        notify()
     }
 
     private func itemStatusChanged(_ item: AVPlayerItem) {
@@ -224,9 +236,9 @@ final class PlayerModel: ObservableObject {
     private func itemDidFinish(_ item: AnyObject?) {
         guard item === player.currentItem else { return }
         isPlaying = false
-        seek(to: 0)
         player.pause()
-        onStateChange?()
+        seek(to: 0)
+        notify()
     }
 
     /// 曾經能播（網址中途過期或斷線）才自動重新解析一次；否則停下並顯示錯誤。

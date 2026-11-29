@@ -106,6 +106,45 @@ let failing = PlayerModel(resolve: { _ in throw ResolveError.ytDlpFailed("ERROR:
 await failing.open("https://youtu.be/abc")
 check(failing.errorMessage?.contains("Private video") == true && failing.title == nil && !failing.isLoading, "resolver error shown")
 
+// MARK: - PlayerModel：可以真的播的本機檔（靜音 WAV）
+
+func makeSilentWav(seconds: Int) -> URL {
+    let rate = 8000, samples = rate * seconds
+    var d = Data()
+    func u32(_ v: Int) { var x = UInt32(v).littleEndian; d.append(Data(bytes: &x, count: 4)) }
+    func u16(_ v: Int) { var x = UInt16(v).littleEndian; d.append(Data(bytes: &x, count: 2)) }
+    d.append(Data("RIFF".utf8)); u32(36 + samples * 2); d.append(Data("WAVEfmt ".utf8))
+    u32(16); u16(1); u16(1); u32(rate); u32(rate * 2); u16(2); u16(16)
+    d.append(Data("data".utf8)); u32(samples * 2); d.append(Data(count: samples * 2))
+    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("yt_audio_silence.wav")
+    try? d.write(to: url)
+    return url
+}
+
+let wav = makeSilentWav(seconds: 120)
+let local = PlayerModel(resolve: { _ in
+    Track(id: "w", title: "Silence", duration: 120, audioURL: wav, httpHeaders: [:], expiresAt: nil)
+})
+await local.open("https://youtu.be/w")
+try? await Task.sleep(nanoseconds: 1_500_000_000)
+local.pause()
+let start = local.elapsed
+local.skip(by: skipForwardSeconds)
+local.skip(by: -skipBackSeconds)      // 第一次 seek 還沒完成就再跳
+check(abs(local.elapsed - (start + 15)) < 0.5, "rapid skips accumulate (start \(start), got \(local.elapsed))")
+try? await Task.sleep(nanoseconds: 1_000_000_000)
+let playerTime = local.elapsed
+check(abs(playerTime - (start + 15)) < 0.5, "player ends at accumulated position (got \(playerTime))")
+
+// 狀態改變時交給 NowPlaying 的 elapsed 要是當下位置，不是最多慢 1 秒的舊值
+var reported: Double = -1
+local.onStateChange = { reported = local.elapsed }
+await local.play()
+try? await Task.sleep(nanoseconds: 2_600_000_000)
+local.setRate(1.25)
+check(abs(reported - (start + 15 + 2.6)) < 0.35, "elapsed fresh on state change (expected ~\(start + 17.6), got \(reported))")
+local.pause()
+
 // MARK: - 需要網路（預設不跑）
 
 if ProcessInfo.processInfo.environment["YT_AUDIO_NETWORK_TEST"] == "1" {
